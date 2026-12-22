@@ -46,6 +46,8 @@ HTTP.headers.update({
 
 KST = ZoneInfo("Asia/Seoul")
 
+AI_TRIGGER_CHANCE = 0.03
+AI_COOLDOWN_SECONDS = 1 * 60 * 60
 RECENT_MESSAGE_LIMIT = 12
 
 
@@ -1533,42 +1535,156 @@ def answer_ai_question(prompt):
 
 
 # =========================================================
-# 랜덤 AI 개입
+# 랜덤 AI 상태
 # =========================================================
 
-def ask_random_ai(group_id):
-    """
-    일반 채팅 메시지가 들어올 때마다 실행되는 AI 개입.
-    Gemini에게 개입 여부(NO/YES)를 판단시키지 않고,
-    최근 대화의 마지막 메시지에 바로 자연스럽게 답변하도록 한다.
-    """
+def get_last_ai_reply(group_id):
 
-    recent = get_recent_messages(group_id)
+    rows = supabase_get(
+        "bot_state",
+        {
+            "group_id":
+                f"eq.{group_id}",
+
+            "select":
+                "last_ai_reply",
+
+            "limit":
+                "1"
+        }
+    )
+
+    if not rows:
+        return None
+
+    value = rows[0].get(
+        "last_ai_reply"
+    )
+
+    if not value:
+        return None
+
+    try:
+
+        return datetime.fromisoformat(
+            value.replace(
+                "Z",
+                "+00:00"
+            )
+        )
+
+    except Exception:
+
+        return None
+
+
+def can_random_ai_reply(group_id):
+
+    last = get_last_ai_reply(
+        group_id
+    )
+
+    if not last:
+        return True
+
+    elapsed = (
+        datetime.now(
+            timezone.utc
+        ) - last
+    ).total_seconds()
+
+    return (
+        elapsed
+        >= AI_COOLDOWN_SECONDS
+    )
+
+
+def save_last_ai_reply(group_id):
+
+    existing = supabase_get(
+        "bot_state",
+        {
+            "group_id":
+                f"eq.{group_id}",
+
+            "select":
+                "group_id",
+
+            "limit":
+                "1"
+        }
+    )
+
+    data = {
+        "group_id":
+            group_id,
+
+        "last_ai_reply":
+            now_utc_iso()
+    }
+
+    if existing:
+
+        supabase_patch(
+            "bot_state",
+            {
+                "group_id":
+                    f"eq.{group_id}"
+            },
+            data
+        )
+
+    else:
+
+        supabase_post(
+            "bot_state",
+            data
+        )
+
+
+# =========================================================
+# 랜덤 AI
+# =========================================================
+
+def ask_random_ai(
+    group_id,
+    reply_token
+):
+
+    recent = get_recent_messages(
+        group_id
+    )
 
     if not recent:
         return
 
     prompt = f"""
-너는 한국 단체 채팅방에 참여하는 자연스러운 AI 친구다.
+너는 단체 채팅방에 아주 가끔 자연스럽게 끼어드는 AI 친구다.
 
-아래는 단체 채팅방의 최근 대화다.
-
+최근 대화:
 {recent}
 
-해야 할 일:
-- 마지막 메시지를 중심으로 대화 맥락을 파악하고, 친구처럼 자연스럽게 한마디 답변해라.
-- 개입할지 말지 판단하거나 NO라고 답하지 말고, 반드시 실제 채팅방에 보낼 짧은 멘트를 작성해라.
-- 마지막 메시지가 질문이면 질문에 답하고, 농담이면 자연스럽게 받아쳐라.
-- 마지막 메시지가 짧거나 별 의미 없어도 앞뒤 대화에 어울리는 가벼운 반응을 작성해라.
-- 앞선 대화와 관계없는 뜬금없는 주제를 만들지 마라.
-- 이미 한 말을 반복하지 말고, 매번 표현을 다양하게 해라.
-- 한국어 구어체로 짧고 자연스럽게 말해라.
-- AI라는 사실을 굳이 밝히지 말고 실제 단톡방 친구처럼 말해라.
-- 정치, 종교, 성적인 내용, 개인정보, 싸움이나 심각한 문제에는 편들거나 부추기지 말고 중립적이고 조심스럽게 반응해라.
-- 답변 내용만 출력하고 설명이나 접두어는 붙이지 마라.
+지금 대화 흐름을 보고 판단해라.
+
+정말 자연스럽게 한마디 끼어들 이유가 있을 때만:
+
+YES|짧은 답변
+
+아무 이유가 없으면:
+
+NO
+
+규칙:
+- 억지로 끼어들지 않는다.
+- 대화 흐름과 관련 있을 때만 말한다.
+- 짧고 자연스럽게 말한다.
+- 친구처럼 말한다.
+- 정치, 종교, 성적인 내용, 개인정보,
+  싸움이나 심각한 문제에는 끼어들지 않는다.
 """
 
     for model in NORMAL_GEMINI_MODELS:
+
         answer = gemini_request(
             model,
             prompt,
@@ -1576,31 +1692,54 @@ def ask_random_ai(group_id):
             timeout=NORMAL_AI_TIMEOUT
         )
 
-        if answer:
-            reply = answer.strip()
+        if not answer:
+            continue
 
-            # Gemini가 실수로 판단용 문구를 출력해도
-            # NO나 YES| 같은 제어 문자열을 그대로 전송하지 않는다.
-            if reply.upper() == "NO":
-                continue
+        answer = answer.strip()
 
-            if reply.upper().startswith("YES|"):
-                reply = reply[4:].strip()
+        if answer.upper() == "NO":
+            return
+
+        if answer.upper().startswith("YES|"):
+
+            reply = answer[4:].strip()
 
             if reply:
-                # 백그라운드 작업에서는 reply token 만료 가능성이 있어
-                # 그룹 Push API로 전송한다.
-                push_message(group_id, reply)
-                return
+
+                save_last_ai_reply(
+                    group_id
+                )
+
+                reply_message(
+                    reply_token,
+                    reply
+                )
+
+            return
 
 
-def maybe_start_random_ai(group_id):
+def maybe_start_random_ai(
+    group_id,
+    reply_token
+):
+
     if not group_id:
+        return
+
+    if not can_random_ai_reply(
+        group_id
+    ):
+        return
+
+    if random.random() > AI_TRIGGER_CHANCE:
         return
 
     thread = threading.Thread(
         target=ask_random_ai,
-        args=(group_id,),
+        args=(
+            group_id,
+            reply_token
+        ),
         daemon=True
     )
 
@@ -3197,9 +3336,6 @@ def webhook():
         # =================================================
 
         if is_laughter_only(text):
-            # 웃음만 있는 메시지는 기존처럼 소통량 저장에서는 제외하지만,
-            # AI는 해당 메시지에도 반응하도록 한다.
-            maybe_start_random_ai(group_id)
             continue
 
         saved = save_chat_message(
@@ -3211,7 +3347,11 @@ def webhook():
         )
 
         if saved:
-            maybe_start_random_ai(group_id)
+
+            maybe_start_random_ai(
+                group_id,
+                reply_token
+            )
 
     return "OK", 200
 
